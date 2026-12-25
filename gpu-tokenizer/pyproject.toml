@@ -1,0 +1,22 @@
+[build-system]
+requires = ["scikit-build-core==0.11.6", "pybind11==3.1.0", "tokenizers==0.23.2"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "confer-gpu"
+version = "1.0.0"
+requires-python = ">=3.12,<3.13"
+license-files = ["native/LICENSE", "native/NOTICE", "LICENSE.nlohmann"]
+
+[project.entry-points."vllm.general_plugins"]
+confer_gpu = "confer_gpu.plugin:register"
+
+[project.entry-points."vllm.endpoint_plugins"]
+confer_gpu = "confer_gpu.plugin:GpuPolicy"
+
+[tool.scikit-build]
+cmake.source-dir = "native"
+wheel.packages = ["confer_gpu"]
+
+[tool.ruff]
+line-length = 100

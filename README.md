@@ -50,6 +50,7 @@ variables listed at the top of that script and runs the engine under `env -i`; t
 argument pass-through, so an engine option that is not spelled out there cannot be enabled
 from the config disk.
 
+vLLM uses the [GPU tokenizer](gpu-tokenizer/README.md) for prompt encoding.
 Speculative decoding is off unless `VLLM_MTP_TOKENS` is set.
 
 ## Image normalizer
@@ -74,10 +75,13 @@ Linux-only checks of the child's filter and the connection protocol (`cargo test
 `image-normalizer/tests/compare_with_vllm.py` compares its pixels with vLLM's own image
 loading.
 
-`vllm-patches/` holds unified diffs against the pinned vLLM release, applied at build time
-(`mkosi.postinst`) with no fuzz; `hashes.txt` lists every patched file with its stock and patched
-sha256, so a vLLM upgrade that touches one of them fails the build rather than silently dropping
-the change (`make check-vllm-patches` re-verifies the set against the wheel on PyPI). They exist
-because confidential-computing guests cannot serve GPU reads of pinned host memory in place and
-turn every host-device copy into a blocking call, which breaks and then serialises vLLM's V2
-model runner. 
+## vLLM patches
+
+The [patches](vllm-patches/) integrate GPU tokenization and adapt the V2 runner to
+confidential guests, where GPU reads of pinned host memory are unavailable and
+host-device copies block.
+
+During the build, `mkosi.postinst` applies the patches without fuzz and checks
+each file against the original and patched SHA-256 hashes in
+[`hashes.txt`](vllm-patches/hashes.txt). Run `make check-vllm-patches` to verify
+the patch set against the pinned wheel from PyPI.

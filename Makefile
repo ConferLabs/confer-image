@@ -123,7 +123,8 @@ mkosi.extra/requirements-vllm.lock: requirements-vllm.lock
 	@mkdir -p mkosi.extra
 	@cp requirements-vllm.lock mkosi.extra/
 
-mkosi.extra/vllm-patches: $(wildcard vllm-patches/*)
+.PHONY: mkosi.extra/vllm-patches
+mkosi.extra/vllm-patches:
 	@rm -rf mkosi.extra/vllm-patches
 	@mkdir -p mkosi.extra
 	@cp -r vllm-patches mkosi.extra/

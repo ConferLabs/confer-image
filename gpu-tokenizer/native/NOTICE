@@ -1,0 +1,10 @@
+GraphTok
+Copyright 2026 the GraphTok contributors
+
+This product is licensed under the Apache License, Version 2.0.
+See LICENSE for the full license text.
+
+Confer maintains a modified subset of GraphTok for device-only encoding.
+The original CPU implementation, integrations and tokenizer fixtures are excluded.
+The build uses JSON for Modern C++ by Niels Lohmann under the MIT License.
+See LICENSE.nlohmann in the installed notices.

@@ -1,0 +1,123 @@
+Run JSON constraints at the GPU sampler boundary.
+
+--- a/v1/engine/core.py
++++ b/v1/engine/core.py
+@@ -1006,7 +1006,14 @@
+             # `structured_output_manager`, each request is independent and
+             # grammar compilation is async. Scheduler always checks grammar
+             # compilation status before scheduling request.
+-            self.structured_output_manager.grammar_init(req)
++            if self.vllm_config.model_config.tokenizer_mode == "confer_gpu":
++                from confer_gpu.policy import prepare_json
++
++                prepare_json(self.structured_output_manager, req)
++                req.structured_output_request = None
++                req.status = RequestStatus.WAITING
++            else:
++                self.structured_output_manager.grammar_init(req)
+         return req, request.current_wave
+
+     def _eep_scale_up_before_kv_init(self):
+--- a/v1/worker/gpu/model_runner.py
++++ b/v1/worker/gpu/model_runner.py
+@@ -213,6 +213,14 @@
+         self.is_first_pp_rank = get_pp_group().is_first_rank
+         self.is_last_pp_rank = get_pp_group().is_last_rank
+
++        self.json_grammar = None
++        if self.is_last_pp_rank and self.model_config.tokenizer_mode == "confer_gpu":
++            from confer_gpu.grammar import JsonGrammar
++
++            self.json_grammar = JsonGrammar.from_model(
++                self.model_config, device, self.max_num_reqs, self.max_model_len
++            )
++
+         # Size the UVA buffer pools to the max number of concurrent in-flight
+         # steps. Must run before any pooled buffer is constructed
+         set_default_max_concurrency(vllm_config.max_concurrent_batches)
+@@ -460,13 +468,16 @@
+                 self.max_num_reqs,
+                 logprobs_mode=self.model_config.logprobs_mode,
+             )
+-            self.structured_outputs_worker = StructuredOutputsWorker(
+-                max_num_logits=self.max_num_reqs * self.decode_query_len,
+-                vocab_size=self.vocab_size,
+-                device=self.device,
+-                mask_stride=self.decode_query_len,
+-                num_bonus_tokens=self.model_state.num_new_sampled_tokens_per_step,
+-            )
++            if self.json_grammar is not None:
++                self.json_grammar.warmup(self.dtype, self.vocab_size)
++            else:
++                self.structured_outputs_worker = StructuredOutputsWorker(
++                    max_num_logits=self.max_num_reqs * self.decode_query_len,
++                    vocab_size=self.vocab_size,
++                    device=self.device,
++                    mask_stride=self.decode_query_len,
++                    num_bonus_tokens=self.model_state.num_new_sampled_tokens_per_step,
++                )
+
+         if self.is_pooling_model and self.is_last_pp_rank:
+             self.pooling_runner = PoolingRunner(self.model, self.vllm_config)
+@@ -971,6 +982,8 @@
+         req_idx = self.req_states.remove_request(req_id)
+         if req_idx is None:
+             return False
++        if self.json_grammar is not None:
++            self.json_grammar.remove(req_idx)
+         if self.pooling_runner is not None:
+             self.pooling_runner.remove_request(req_idx)
+         if self.pp_handler is not None:
+@@ -1029,6 +1042,8 @@
+                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
+             )
+             req_index = self.req_states.req_id_to_index[req_id]
++            if self.json_grammar is not None:
++                self.json_grammar.add(req_index, new_req_data)
+             if self.adaptive_verification is not None:
+                 self.adaptive_verification.add_request(req_index)
+
+@@ -1420,7 +1435,12 @@
+             sample_hidden_states = hidden_states[input_batch.logits_indices]
+             logits = self.model.compute_logits(sample_hidden_states)
+
+-        if grammar_output is not None:
++        if self.json_grammar is not None:
++            if grammar_output is not None:
++                raise RuntimeError("Unexpected host grammar mask")
++
++            self.json_grammar.apply(logits, input_batch)
++        elif grammar_output is not None:
+             # Apply grammar bitmask to the logits in-place.
+             assert self.structured_outputs_worker is not None
+             self.structured_outputs_worker.apply_grammar_bitmask(
+@@ -1862,6 +1882,10 @@
+         sampler_output, num_sampled, num_rejected = self.sample(
+             hidden_states, input_batch, grammar_output
+         )
++        if self.json_grammar is not None:
++            self.json_grammar.update(
++                input_batch, sampler_output.sampled_token_ids, num_sampled
++            )
+         if grammar_output is not None and grammar_output.conditional_token_ids:
+             # Requests still reasoning: end their windows at the reasoning-end
+             # marker so the token after it is always grammar-constrained.
+@@ -1908,6 +1932,7 @@
+         )
+         # Start async output copy here so that it can overlap with speculator proposal.
+         async_output = AsyncOutput(
++            decode_table=self.json_grammar.vocab if self.json_grammar else None,
+             model_runner_output=model_runner_output,
+             sampler_output=sampler_output,
+             num_sampled_tokens=num_sampled,
+--- a/v1/worker/gpu/warmup.py
++++ b/v1/worker/gpu/warmup.py
+@@ -333,7 +333,7 @@
+         # Warm up sampler and perform a decode step for non-pooling models.
+
+         grammar_output = None
+-        if model_runner.is_last_pp_rank:
++        if model_runner.structured_outputs_worker is not None:
+             # Build a GrammarOutput to exercise the structured output bitmask
+             # kernel during the prefill step.
+             vocab_size = model_runner.model_config.get_vocab_size()

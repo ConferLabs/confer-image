@@ -19,25 +19,30 @@
 #   VLLM_ENABLE_PREFIX_CACHING  0 (default) | 1
 #   VLLM_ASYNC_SCHEDULING       1 (default) | 0 to run the scheduler synchronously
 #   VLLM_GDN_DECODE_KERNEL      cuda (default) | triton
-#   VLLM_MODEL_RUNNER           v2 (default) | v1 (the pre-0.29 GPU model runner)
+#   VLLM_MODEL_RUNNER           v2 only
 #   VLLM_CUDA_LAUNCH_BLOCKING   0 (default) | 1 serialises kernel launches so a device-side
 #                               assert names the faulting kernel; slow, diagnosis only
 #   VLLM_CC_MULTISTEP           0 (default) | 2 = keep two decode steps in flight with a deferred
 #                               token readback (Model Runner V2 only; see the vLLM source patches).
-#                               Only 2 is allowed: the engine's structured-output handling assumes at
-#                               most one batch in flight ahead of a grammar-constrained request, and
-#                               a deeper queue makes JSON-mode requests fail with grammar rejections.
 
 set -u
 
 is_true() { [[ "${1:-0}" =~ ^(1|true|yes)$ ]]; }
 
 case "${VLLM_GDN_DECODE_KERNEL:-cuda}" in cuda|triton) ;; *) echo "confer-vllm: VLLM_GDN_DECODE_KERNEL must be cuda or triton" >&2; exit 64 ;; esac
-case "${VLLM_MODEL_RUNNER:-v2}" in v1|v2) ;; *) echo "confer-vllm: VLLM_MODEL_RUNNER must be v1 or v2" >&2; exit 64 ;; esac
 case "${VLLM_CUDA_LAUNCH_BLOCKING:-0}" in 0|1) ;; *) echo "confer-vllm: VLLM_CUDA_LAUNCH_BLOCKING must be 0 or 1" >&2; exit 64 ;; esac
 case "${VLLM_CC_MULTISTEP:-0}" in 0|2) ;; *) echo "confer-vllm: VLLM_CC_MULTISTEP must be 0 or 2" >&2; exit 64 ;; esac
+
+if [[ "${VLLM_MODEL_RUNNER-v2}" != v2 ]]; then
+  echo "confer-vllm: GPU tokenization requires the V2 model runner" >&2
+  exit 64
+fi
+
 args=(
   --model "$VLLM_MODEL"
+  --tokenizer "$VLLM_MODEL"
+  --tokenizer-mode confer_gpu
+  --middleware confer_gpu.plugin.RequireGpuPolicy
   --served-model-name "$VLLM_SERVED_MODEL_NAME"
   --host 127.0.0.1
   --port "$VLLM_PORT"
@@ -61,9 +66,7 @@ is_true "${VLLM_ENABLE_CHUNKED_PREFILL:-1}"  && args+=(--enable-chunked-prefill)
 is_true "${VLLM_ENABLE_PREFIX_CACHING:-0}"   && args+=(--enable-prefix-caching)
 is_true "${VLLM_ASYNC_SCHEDULING:-1}"        || args+=(--no-async-scheduling)
 
-# Engine environment beyond the fixed set below; unset means the engine default.
-engine_env=()
-[ "${VLLM_MODEL_RUNNER:-v2}" = v1 ]          && engine_env+=(VLLM_USE_V2_MODEL_RUNNER=0)
+engine_env=(VLLM_PLUGINS=confer_gpu VLLM_USE_V2_MODEL_RUNNER=1)
 is_true "${VLLM_CUDA_LAUNCH_BLOCKING:-0}"    && engine_env+=(CUDA_LAUNCH_BLOCKING=1)
 [ "${VLLM_CC_MULTISTEP:-0}" != 0 ]           && engine_env+=(VLLM_CC_INFLIGHT_STEPS="$VLLM_CC_MULTISTEP" VLLM_CC_LAZY_READBACK=1 VLLM_CC_H2D_STREAM=1 VLLM_PINNED_STAGING=1 VLLM_CC_WORKER_DRAIN_LAG=1)
 

@@ -1,0 +1,127 @@
+GPU sample records and device-only detokenization for Model Runner V2.
+
+--- a/v1/core/sched/scheduler.py
++++ b/v1/core/sched/scheduler.py
+@@ -2093,6 +2093,9 @@
+                     EngineCoreOutput(
+                         request_id=req_id,
+                         new_token_ids=new_token_ids,
++                        new_token_bytes=model_runner_output.token_bytes_for(
++                            req_index, len(new_token_ids)
++                        ),
+                         finish_reason=finish_reason,
+                         new_logprobs=new_logprobs,
+                         new_sampling_mask=new_sampling_mask,
+--- a/v1/engine/__init__.py
++++ b/v1/engine/__init__.py
+@@ -232,6 +232,7 @@
+     # Per-request spec-decode acceptance; attached only on the final output.
+     # Appended last so `array_like` positional serialization stays compatible.
+     spec_decode_metrics: RequestSpecDecodeMetrics | None = None
++    new_token_bytes: bytes | None = None
+
+     @property
+     def finished(self) -> bool:
+--- a/v1/engine/detokenizer.py
++++ b/v1/engine/detokenizer.py
+@@ -39,6 +39,9 @@
+     def num_output_tokens(self) -> int:
+         return len(self.token_ids)
+
++    def update_from_output(self, output, stop_terminated: bool) -> str | None:
++        return self.update(output.new_token_ids, stop_terminated)
++
+     def update(self, new_token_ids: list[int], stop_terminated: bool) -> str | None:
+         self.token_ids.extend(new_token_ids)
+         return None
+@@ -57,6 +60,11 @@
+         if tokenizer is None:
+             # No tokenizer => skipping detokenization.
+             return IncrementalDetokenizer()
++
++        if getattr(tokenizer, "confer_gpu", False) is True:
++            from confer_gpu.decoder import GpuDetokenizer
++
++            return GpuDetokenizer(request)
+
+         if USE_FAST_DETOKENIZER and isinstance(tokenizer, TokenizersBackend):
+             # Fast tokenizer => use tokenizers library DecodeStream.
+--- a/v1/outputs.py
++++ b/v1/outputs.py
+@@ -384,6 +384,16 @@
+     # ``None`` when ``return_sampling_mask`` is off.
+     sampling_masks: SamplingMaskLists | None = None
+
++    sampled_token_bytes: list[bytes] | None = None
++
++    def token_bytes_for(self, index: int, count: int) -> bytes | None:
++        if self.sampled_token_bytes is None:
++            return None
++
++        from confer_gpu.records import accepted_prefix
++
++        return accepted_prefix(self.sampled_token_bytes[index], count)
++
+     @staticmethod
+     def with_kv_conn_output_only(
+         kv_connector_output: KVConnectorOutput | None,
+--- a/v1/worker/gpu/async_utils.py
++++ b/v1/worker/gpu/async_utils.py
+@@ -145,6 +145,7 @@
+         copy_stream: torch.cuda.Stream,
+         check_ep_fault: bool = False,
+         routed_experts: RoutedExpertsTensors | None = None,
++        decode_table: torch.Tensor | None = None,
+     ):
+         # NOTE(woosuk): We must retain references to the GPU tensors,
+         # as the copy operations are performed on a different CUDA stream than
+@@ -164,8 +165,20 @@
+             and sampler_output.sampling_mask_tensors is None
+             and not self.model_runner_output.prompt_logprobs_dict
+         )
++
++        ids = sampler_output.sampled_token_ids
++        self.has_token_bytes = decode_table is not None
++
++        if decode_table is not None:
++            from confer_gpu.readback import gather
++
++            ids = gather(ids, num_sampled_tokens, decode_table)
++        elif lazy_ok:
++            ids = ids.clone()
++
++        self.sample_source = ids
++
+         if lazy_ok:
+-            ids = sampler_output.sampled_token_ids.clone()
+             nst = num_sampled_tokens.clone()
+             nans = sampler_output.num_nans.clone() if sampler_output.num_nans is not None else None
+             ready = torch.cuda.Event()
+@@ -202,7 +215,7 @@
+     def _issue_copies(self, sampler_output, num_sampled_tokens, routed_experts,
+                       check_ep_fault, copy_stream) -> None:
+         if True:
+-            self.sampled_token_ids = async_copy_to_np(sampler_output.sampled_token_ids)
++            self.sampled_token_ids = async_copy_to_np(self.sample_source)
+             self.logprobs_tensors: LogprobsTensors | None = None
+             if sampler_output.logprobs_tensors is not None:
+                 self.logprobs_tensors = (
+@@ -249,8 +262,17 @@
+         # the existing model runner.
+         # Going forward, we should keep the data structures as NumPy arrays
+         # rather than Python lists.
+-        sampled_token_ids: list[list[int]] = self.sampled_token_ids.tolist()
+         num_sampled_tokens: list[int] = self.num_sampled_tokens_np.tolist()
++        ids = self.sampled_token_ids
++
++        if self.has_token_bytes:
++            from confer_gpu.records import split_samples
++
++            ids, self.model_runner_output.sampled_token_bytes = split_samples(
++                ids, num_sampled_tokens
++            )
++
++        sampled_token_ids: list[list[int]] = ids.tolist()
+         for token_ids, num_tokens in zip(sampled_token_ids, num_sampled_tokens):
+             del token_ids[num_tokens:]
+         self.model_runner_output.sampled_token_ids = sampled_token_ids

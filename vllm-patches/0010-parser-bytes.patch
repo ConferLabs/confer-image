@@ -1,0 +1,454 @@
+Read GPU samples per completion and scan control symbols without hashing generated text or IDs.
+
+--- a/entrypoints/openai/chat_completion/serving.py
++++ b/entrypoints/openai/chat_completion/serving.py
+@@ -260,6 +260,14 @@
+         request: ChatCompletionRequest,
+         raw_request: Request | None = None,
+     ) -> AsyncGenerator[str, None] | ChatCompletionResponse | ErrorResponse:
++        if self.model_config.tokenizer_mode == "confer_gpu":
++            from confer_gpu.policy import supports_chat_constraints
++
++            if not supports_chat_constraints(request):
++                return self.create_error_response(
++                    "GPU mode supports JSON objects and non-strict automatic tools"
++                )
++
+         # Streaming response
+         tokenizer = self.renderer.tokenizer
+         assert tokenizer is not None
+@@ -267,7 +275,9 @@
+         parser: Parser | None = None
+         if self.parser_cls is not None:
+             parser = self.parser_cls(
+-                tokenizer,
++                tokenizer.for_parser()
++                if self.model_config.tokenizer_mode == "confer_gpu"
++                else tokenizer,
+                 request.tools,
+                 chat_template_kwargs=chat_template_kwargs,
+                 model_config=self.model_config,
+@@ -328,6 +338,11 @@
+                     max_tokens,
+                     self.default_sampling_params,
+                 )
++
++            if self.model_config.tokenizer_mode == "confer_gpu":
++                from confer_gpu.policy import validate_generation
++
++                validate_generation(sampling_params, self.renderer.get_tokenizer())
+
+             self._log_inputs(
+                 sub_request_id,
+@@ -490,7 +505,9 @@
+                     )
+                 parsers: list[Parser | None] = [
+                     self.parser_cls(
+-                        tokenizer,
++                        tokenizer.for_parser()
++                        if self.model_config.tokenizer_mode == "confer_gpu"
++                        else tokenizer,
+                         request.tools,
+                         chat_template_kwargs=chat_template_kwargs,
+                         model_config=self.model_config,
+@@ -653,13 +670,22 @@
+                     delta_message: DeltaMessage | None
+
+                     if parser is not None:
+-                        delta_message = parser.parse_delta(
+-                            delta_text=delta_text,
+-                            delta_token_ids=as_list(output.token_ids),
+-                            request=request,
+-                            prompt_token_ids=res.prompt_token_ids,
+-                            finished=output.finish_reason is not None,
+-                        )
++                        finished = output.finish_reason is not None
++                        with output.parser_scope(parser):
++                            delta_message = parser.parse_delta(
++                                delta_text=delta_text,
++                                delta_token_ids=as_list(output.token_ids),
++                                request=request,
++                                prompt_token_ids=res.prompt_token_ids,
++                                finished=finished,
++                            )
++
++                            generated_token_ids[i].extend(output.token_ids)
++                            if finished or include_continuous_usage:
++                                ids = tuple(generated_token_ids[i])
++                                previous_reasoning_tokens[i] = (
++                                    parser.count_reasoning_tokens(ids)
++                                )
+                         if delta_message is not None and delta_message.tool_calls:
+                             tools_streamed[i] = True
+
+@@ -671,11 +697,6 @@
+
+                     # set the previous values for the next iteration
+                     previous_num_tokens[i] += len(output.token_ids)
+-                    if parser is not None:
+-                        generated_token_ids[i].extend(output.token_ids)
+-                        previous_reasoning_tokens[i] = parser.count_reasoning_tokens(
+-                            tuple(generated_token_ids[i])
+-                        )
+
+                     # if the message delta is None (e.g. because it was a
+                     # "control token" for tool calls or the parser otherwise
+@@ -967,17 +988,18 @@
+                 logprobs = None
+
+             if parser is not None:
+-                reasoning, content, tool_calls = parser.parse(
+-                    output.text,
+-                    request,
+-                    enable_auto_tools=self.enable_auto_tools,
+-                    model_output_token_ids=token_ids,
+-                )
+-                suppress_metadata = not request.include_reasoning and parser is not None
+-                if not request.include_reasoning:
++                with output.parser_scope(parser):
++                    reasoning, content, tool_calls = parser.parse(
++                        output.text,
++                        request,
++                        enable_auto_tools=self.enable_auto_tools,
++                        model_output_token_ids=token_ids,
++                    )
++                    total_reasoning_tokens += parser.count_reasoning_tokens(token_ids)
++
++                suppress_metadata = not request.include_reasoning
++                if suppress_metadata:
+                     reasoning = None
+-                total_reasoning_tokens += parser.count_reasoning_tokens(token_ids)
+-                if suppress_metadata:
+                     logprobs = None
+             else:
+                 reasoning = None
+--- a/entrypoints/openai/completion/serving.py
++++ b/entrypoints/openai/completion/serving.py
+@@ -176,6 +176,11 @@
+                     self.default_sampling_params,
+                 )
+
++            if self.model_config.tokenizer_mode == "confer_gpu":
++                from confer_gpu.policy import validate_generation
++
++                validate_generation(sampling_params, self.renderer.get_tokenizer())
++
+             request_id_item = f"{request_id}-{i}"
+
+             self._log_inputs(
+--- a/entrypoints/scale_out/token_in_token_out/serving.py
++++ b/entrypoints/scale_out/token_in_token_out/serving.py
+@@ -126,6 +126,11 @@
+             raw_request.state.request_metadata = request_metadata
+
+         sampling_params = request.sampling_params
++        if self.model_config.tokenizer_mode == "confer_gpu":
++            from confer_gpu.policy import validate_generation
++
++            validate_generation(sampling_params, self.renderer.get_tokenizer())
++
+         max_num_seqs = self.engine_client.vllm_config.scheduler_config.max_num_seqs
+         if sampling_params.n > max_num_seqs:
+             return self.create_error_response(
+--- a/outputs.py
++++ b/outputs.py
+@@ -3,8 +3,9 @@
+
+ from collections.abc import MutableSequence
+ from collections.abc import Sequence as GenericSequence
++from contextlib import nullcontext
+ from dataclasses import dataclass
+-from typing import Any, Generic
++from typing import TYPE_CHECKING, Any, Generic
+
+ import numpy as np
+ import torch
+@@ -14,6 +15,10 @@
+ from vllm.logprobs import PromptLogprobs, SampleLogprobs
+ from vllm.lora.request import LoRARequest
+ from vllm.v1.metrics.stats import RequestSpecDecodeMetrics, RequestStateStats
++
++if TYPE_CHECKING:
++    from confer_gpu.parser import SampleView
++    from vllm.parser.abstract_parser import Parser
+
+ logger = init_logger(__name__)
+
+@@ -66,6 +71,13 @@
+     lora_request: LoRARequest | None = None
+     sampling_mask: SamplingMask | None = None
+     spec_decode_metrics: RequestSpecDecodeMetrics | None = None
++    gpu_history: "SampleView | None" = None
++
++    def parser_scope(self, parser: "Parser"):
++        if self.gpu_history is None:
++            return nullcontext()
++
++        return parser.model_tokenizer.samples.read(self.gpu_history)
+
+     def finished(self) -> bool:
+         return self.finish_reason is not None
+@@ -186,6 +198,7 @@
+                         if not isinstance(completion.token_ids, MutableSequence):
+                             completion.token_ids = list(completion.token_ids)
+                         completion.token_ids.extend(next_completion.token_ids)
++                        completion.gpu_history = next_completion.gpu_history
+                         if next_completion.logprobs:
+                             assert completion.logprobs is not None
+                             completion.logprobs.extend(next_completion.logprobs)  # type: ignore[arg-type]
+--- a/parser/engine/incremental_lexer.py
++++ b/parser/engine/incremental_lexer.py
+@@ -37,11 +37,8 @@
+     __slots__ = (
+         "terminals",
+         "literal_strings",
+-        "max_literal_len",
+         "literal_first_chars",
+         "has_only_literals",
+-        "prefix_set",
+-        "literals_by_first",
+     )
+
+     def __init__(self, terminals: list[TerminalDef]) -> None:
+@@ -55,27 +52,10 @@
+                 literal_strings.append((t.literal, t.name))
+
+         self.literal_strings = literal_strings
+-        max_len = 0
+-        for lit, _ in literal_strings:
+-            if len(lit) > max_len:
+-                max_len = len(lit)
+-        self.max_literal_len = max_len
+-        self.literal_first_chars = frozenset(
+-            lit[0] for lit, _ in literal_strings if lit
++        self.literal_first_chars = tuple(
++            dict.fromkeys(lit[0] for lit, _ in literal_strings if lit)
+         )
+         self.has_only_literals = all(t.is_literal for t in terminals)
+-
+-        prefix_set: set[str] = set()
+-        for lit, _ in literal_strings:
+-            for i in range(1, len(lit)):
+-                prefix_set.add(lit[:i])
+-        self.prefix_set = frozenset(prefix_set)
+-
+-        by_first: dict[str, list[tuple[str, str]]] = {}
+-        for lit, name in literal_strings:
+-            if lit:
+-                by_first.setdefault(lit[0], []).append((lit, name))
+-        self.literals_by_first = by_first
+
+
+ class IncrementalLexer:
+@@ -101,18 +81,14 @@
+             shape = terminals
+         else:
+             shape = LexerShape(terminals)
+-        self._shape = shape
+         self.terminals = shape.terminals
+         self.content_terminal = content_terminal
+         self.buffer = ""
+         self._token_counts: list[int] = []
+
+         self._literal_strings = shape.literal_strings
+-        self._max_literal_len = shape.max_literal_len
+         self._literal_first_chars = shape.literal_first_chars
+         self._has_only_literals = shape.has_only_literals
+-        self._prefix_set = shape.prefix_set
+-        self._literals_by_first = shape.literals_by_first
+
+     def reset(self) -> None:
+         self.buffer = ""
+@@ -185,8 +161,6 @@
+         first_chars = self._literal_first_chars
+         content_terminal = self.content_terminal
+         has_only_literals = self._has_only_literals
+-        literals_by_first = self._literals_by_first
+-        prefix_set = self._prefix_set
+
+         while self.buffer:
+             if has_only_literals and first_chars:
+@@ -205,37 +179,21 @@
+
+             best_match: tuple[str, str, int] | None = None
+
+-            first = self.buffer[0]
+-            for lit, name in literals_by_first.get(first, ()):
+-                if self.buffer.startswith(lit) and (
+-                    best_match is None or len(lit) > best_match[2]
++            # Compare against the configured literals without hashing output text.
++            partial = False
++            for lit, name in self._literal_strings:
++                if len(lit) > len(self.buffer):
++                    partial |= lit.startswith(self.buffer)
++                elif (
++                    lit
++                    and self.buffer.startswith(lit)
++                    and (best_match is None or len(lit) > best_match[2])
+                 ):
+                     best_match = (name, lit, len(lit))
+
+-            # If the current buffer is both a complete literal and the prefix
+-            # of a longer literal, wait for the next chunk. For example,
+-            # "<invoke name=" should not be emitted before the next chunk
+-            # proves whether this is the quoted form '<invoke name="'.
+-            if self.buffer in prefix_set and not final:
+-                if best_match is not None:
+-                    longer_match = False
+-                    for lit, _ in literals_by_first.get(first, ()):
+-                        if len(lit) > best_match[2] and lit.startswith(self.buffer):
+-                            longer_match = True
+-                            break
+-                    if not longer_match:
+-                        tokens.append(
+-                            LexToken(
+-                                best_match[0],
+-                                best_match[1],
+-                                self._pop_token_count(best_match[2]),
+-                            )
+-                        )
+-                        self.buffer = self.buffer[best_match[2] :]
+-                        continue
+-                    break
+-                else:
+-                    break
++            # A longer literal can still supersede a complete shorter match.
++            if partial and not final:
++                break
+
+             if best_match is not None:
+                 tokens.append(
+--- a/parser/engine/streaming_parser_engine.py
++++ b/parser/engine/streaming_parser_engine.py
+@@ -137,7 +137,6 @@
+             resolved_token_ids.update(drop_info.extra_token_ids)
+             lexer_shape = drop_info.lexer_shape
+
+-        self._resolved_token_ids = resolved_token_ids
+         self._has_drops = drop_info is not None
+
+         self._scanner = TokenIDScanner(
+@@ -223,19 +222,12 @@
+             delta_text
+             and not self._lexer.buffer
+             and not self._scanner._deferred_terminals
+-            and self._lexer._literal_first_chars.isdisjoint(delta_text)
++            and not any(ch in delta_text for ch in self._lexer._literal_first_chars)
++            and not self._scanner.has_terminal(delta_token_ids)
+         ):
+-            has_special = False
+-            for tid in delta_token_ids:
+-                if tid in self._resolved_token_ids:
+-                    has_special = True
+-                    break
+-            if not has_special:
+-                events = self._emit_for_state(
+-                    delta_text, token_count=len(delta_token_ids)
+-                )
+-                self._record_reasoning_tokens(events)
+-                return events
++            events = self._emit_for_state(delta_text, token_count=len(delta_token_ids))
++            self._record_reasoning_tokens(events)
++            return events
+
+         scanner_items = self._scanner.scan(delta_text, delta_token_ids)
+
+--- a/parser/engine/token_id_scanner.py
++++ b/parser/engine/token_id_scanner.py
+@@ -47,7 +47,8 @@
+         token_id_to_terminal: dict[int, str],
+         tokenizer,
+     ) -> None:
+-        self.token_id_to_terminal = token_id_to_terminal
++        self._terminal_ids = tuple(token_id_to_terminal)
++        self._terminals = tuple(token_id_to_terminal.items())
+         self.tokenizer = tokenizer
+         self._token_text_cache: dict[int, str] = {}
+         self._deferred_terminals: list[PreLexedTerminal] = []
+@@ -73,7 +74,15 @@
+     def _decode_tokens(self, token_ids: Sequence[int]) -> tuple[str, ...]:
+         if self.tokenizer is None:
+             return ()
++
++        if getattr(self.tokenizer, "confer_gpu", False) is True:
++            pieces = self.tokenizer.samples.pieces(token_ids)
++            return tuple(data.decode("utf-8", "replace") for data in pieces)
++
+         return tuple(self._decode_token(tid) for tid in token_ids)
++
++    def has_terminal(self, ids: Sequence[int]) -> bool:
++        return any(tid in self._terminal_ids for tid in ids)
+
+     _EMPTY: tuple[LexerInput, ...] = ()
+
+@@ -91,7 +100,7 @@
+                 self._resolve_deferred(delta_text, len(delta_token_ids))
+             )
+
+-        if not self.token_id_to_terminal:
++        if not self.has_terminal(delta_token_ids):
+             if effective_text:
+                 token_texts = self._decode_tokens(delta_token_ids)
+                 prefix_items.append(
+@@ -101,38 +110,16 @@
+                         deferred_trailing_count + len(token_texts),
+                     )
+                 )
+-            return prefix_items
+-
+-        has_special = False
+-        token_id_to_terminal = self.token_id_to_terminal
+-        for tid in delta_token_ids:
+-            if tid in token_id_to_terminal:
+-                has_special = True
+-                break
+-
+-        if not has_special:
+-            if effective_text:
+-                if not prefix_items:
+-                    token_texts = self._decode_tokens(delta_token_ids)
+-                    return [TextChunk(effective_text, token_texts, len(token_texts))]
+-                token_texts = self._decode_tokens(delta_token_ids)
+-                prefix_items.append(
+-                    TextChunk(
+-                        effective_text,
+-                        token_texts,
+-                        deferred_trailing_count + len(token_texts),
+-                    )
+-                )
+             return prefix_items or self._EMPTY
+
+-        decoded_token_texts = [self._decode_token(tid) for tid in delta_token_ids]
++        decoded_token_texts = self._decode_tokens(delta_token_ids)
+
+         results: list[LexerInput] = []
+         text_accum: list[str] = []
+         token_text_accum: list[str] = []
+
+         for idx, tid in enumerate(delta_token_ids):
+-            terminal = self.token_id_to_terminal.get(tid)
++            terminal = next((name for key, name in self._terminals if key == tid), None)
+             if terminal is not None:
+                 if text_accum:
+                     joined = "".join(text_accum)
+--- a/v1/engine/output_processor.py
++++ b/v1/engine/output_processor.py
+@@ -438,6 +438,7 @@
+             finish_reason=str(finish_reason) if finished else None,
+             stop_reason=stop_reason if finished else None,
+             spec_decode_metrics=self.spec_decode_metrics if finished else None,
++            gpu_history=getattr(self.detokenizer, "gpu_history", None),
+         )
+
+     def _new_pooling_output(self, pooling_output: torch.Tensor) -> PoolingOutput:
+@@ -692,8 +693,8 @@
+                         engine_core_output.new_sampling_mask
+                     )
+                 # 2) Detokenize the token ids into text and perform stop checks.
+-                stop_string = req_state.detokenizer.update(
+-                    new_token_ids, finish_reason == FinishReason.STOP
++                stop_string = req_state.detokenizer.update_from_output(
++                    engine_core_output, finish_reason == FinishReason.STOP
+                 )
+                 if stop_string:
+                     finish_reason = FinishReason.STOP

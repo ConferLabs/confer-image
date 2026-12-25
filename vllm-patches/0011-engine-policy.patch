@@ -1,0 +1,126 @@
+Enforce GPU serving policy at the API, engine and sampler boundaries.
+
+--- a/entrypoints/serve/tokenize/serving.py
++++ b/entrypoints/serve/tokenize/serving.py
+@@ -63,6 +63,12 @@
+         if error_check_ret is not None:
+             return error_check_ret
+
++        if (
++            request.return_token_strs
++            and self.model_config.tokenizer_mode == "confer_gpu"
++        ):
++            return self.create_error_response("GPU mode excludes token strings")
++
+         request_id = f"tokenize-{self._base_request_id(raw_request)}"
+
+         lora_request = self._maybe_get_adapters(request)
+@@ -131,6 +137,11 @@
+         error_check_ret = await self._check_model(request)
+         if error_check_ret is not None:
+             return error_check_ret
++
++        if self.model_config.tokenizer_mode == "confer_gpu":
++            return self.create_error_response(
++                "GPU mode excludes detokenization of supplied IDs"
++            )
+
+         request_id = f"tokenize-{self._base_request_id(raw_request)}"
+
+--- a/v1/engine/input_processor.py
++++ b/v1/engine/input_processor.py
+@@ -94,6 +94,11 @@
+             if not supported_generation_tasks:
+                 raise VLLMValidationError("This model does not support generation")
+
++            if self.model_config.tokenizer_mode == "confer_gpu":
++                from confer_gpu.policy import validate_sampling
++
++                validate_sampling(params, self.get_tokenizer().max_token_id)
++
+             params.verify(
+                 self.model_config,
+                 self.speculative_config,
+--- a/tokenizers/registry.py
++++ b/tokenizers/registry.py
+@@ -213,6 +213,14 @@
+         tokenizer_cls_ = TokenizerRegistry.load_tokenizer_cls(tokenizer_mode)
+     else:
+         tokenizer_cls_ = tokenizer_cls
++
++    if tokenizer_mode == "confer_gpu":
++        from confer_gpu.metadata import MetadataTokenizer
++
++        if tokenizer_cls_ is not MetadataTokenizer:
++            raise ValueError("Expected the GPU metadata tokenizer")
++
++        return tokenizer_cls_.from_pretrained(tokenizer_name, *args, **kwargs)
+
+     # Ensure that, if the config were to come from vllm.transformers_utils.config, it is
+     # registered with AutoConfig before the tokenizer is loaded. This is necessary since
+--- a/multimodal/processing/context.py
++++ b/multimodal/processing/context.py
+@@ -241,12 +241,19 @@
+         merged_kwargs = self.get_merged_mm_kwargs(kwargs)
+         merged_kwargs.pop("tokenizer", None)
+
+-        return cached_processor_from_config(
++        processor = cached_processor_from_config(
+             self.model_config,
+             processor_cls=typ,
+             tokenizer=tokenizer,
+             **merged_kwargs,
+         )
++
++        if self.model_config.tokenizer_mode == "confer_gpu" and (
++            tokenizer is None or getattr(processor, "tokenizer", None) is not tokenizer
++        ):
++            raise ValueError("Processor must retain the GPU tokenizer")
++
++        return processor
+
+     def init_processor(
+         self,
+--- a/renderers/base.py
++++ b/renderers/base.py
+@@ -252,6 +252,9 @@
+         """
+         from vllm.entrypoints.chat_utils import ChatTemplateResolutionError
+
++        # GPU serving requires all enabled input paths to pass warmup.
++        strict = self.model_config.tokenizer_mode == "confer_gpu"
++
+         # prevent MM processor hangs
+         with set_default_torch_num_threads(1):
+             try:
+@@ -263,8 +266,12 @@
+                 elapsed = time.perf_counter() - start_time
+                 logger.debug("Chat template warmup completed in %.3fs", elapsed)
+             except ChatTemplateResolutionError:
++                if strict:
++                    raise
+                 logger.debug("This model does not support chat template.")
+             except Exception:
++                if strict:
++                    raise
+                 logger.warning("Chat template warmup failed", exc_info=True)
+
+             if self.mm_processor:
+@@ -275,6 +282,8 @@
+                         log_prefix="Multi-modal",
+                     )
+                 except Exception:
++                    if strict:
++                        raise
+                     logger.warning("Multi-modal warmup failed")
+                 finally:
+                     self.clear_mm_cache()
+@@ -287,6 +296,8 @@
+                         log_prefix="Readonly multi-modal",
+                     )
+                 except Exception:
++                    if strict:
++                        raise
+                     logger.warning("Readonly multi-modal warmup failed")
+                 finally:
+                     self._clear_processor_cache(self._readonly_mm_processor)

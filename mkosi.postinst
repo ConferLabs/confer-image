@@ -105,6 +105,7 @@ else
             || { echo "ERROR: $rel does not match its expected hash after patching"; exit 1; }
     done < "$VLLM_PATCHES/hashes.txt"
 fi
+chroot /buildroot python3 -B /vllm-patches/verify_runtime.py
 rm -rf /buildroot/vllm-patches
 
 # Stage 2: Install attestation SDK in isolated venv (skip if already installed with same requirements)

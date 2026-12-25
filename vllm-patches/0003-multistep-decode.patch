@@ -123,7 +123,7 @@ keeps VLLM_CC_INFLIGHT_STEPS steps in flight so the host enqueue overlaps GPU wo
          self.copy_event.synchronize()
  
          # NOTE(woosuk): The following code is to ensure compatibility with
-@@ -250,8 +328,27 @@
+@@ -250,8 +328,40 @@
          return self.model_runner_output
  
  
@@ -140,13 +140,26 @@ keeps VLLM_CC_INFLIGHT_STEPS steps in flight so the host enqueue overlaps GPU wo
 +    # Persistent pinned destination ring: a fresh pinned allocation per step pays the
 +    # confidential-computing bounce-buffer setup toll; reuse of a slot happens
 +    # _D2H_RING_DEPTH steps later, well after get_output() consumed it (batch queue <= 2).
-+    key = (tuple(x.shape), x.dtype)
-+    slots = _d2h_slots.setdefault(key, [])
-+    if not slots:
-+        slots.extend(torch.empty(x.shape, dtype=x.dtype, pin_memory=True) for _ in range(_D2H_RING_DEPTH))
++    # Sample records are [batch, drafts + 1, words]. An exact-size ring
++    # for every batch would retain quadratic pinned memory.
++    shape = tuple(x.shape)
++    if x.ndim == 3 and x.shape[0]:
++        capacity = 1 << (x.shape[0] - 1).bit_length()
++        shape = (capacity, *x.shape[1:])
++
++    key = (shape, x.dtype)
++    if key not in _d2h_slots:
++        _d2h_slots[key] = [
++            torch.empty(shape, dtype=x.dtype, pin_memory=True)
++            for _ in range(_D2H_RING_DEPTH)
++        ]
 +        _d2h_next[key] = 0
-+    i = _d2h_next[key]; _d2h_next[key] = (i + 1) % _D2H_RING_DEPTH
-+    dst = slots[i]
++
++    i = _d2h_next[key]
++    _d2h_next[key] = (i + 1) % _D2H_RING_DEPTH
++    dst = _d2h_slots[key][i]
++    if shape != x.shape:
++        dst = dst[: x.shape[0]]
 +    dst.copy_(x, non_blocking=True)
 +    return dst.numpy()
  

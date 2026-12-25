@@ -5,7 +5,6 @@
 # NOTE: Changes made here do NOT persist to the final image!
 # Build scripts run in a temporary overlay for compiling/building.
 # Only files installed under $DESTDIR are copied into the image.
-# Python packages are installed in mkosi.postinst (which persists to final image).
 
 set -euo pipefail
 
@@ -39,5 +38,8 @@ if readelf --dynamic "$NORMALIZER_BINARY" | grep -q '(NEEDED)'; then
 fi
 install -D -m 0755 "$NORMALIZER_BINARY" "$DESTDIR/usr/lib/confer/confer-image-normalizer"
 echo "✓ confer-image-normalizer $(sha256sum "$NORMALIZER_BINARY" | cut -d' ' -f1)"
+
+echo "==> Building GPU tokenizer"
+bash "$SRCDIR/src/gpu-tokenizer/build.sh"
 
 echo "==> Build complete"

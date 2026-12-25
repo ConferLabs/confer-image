@@ -1,0 +1,150 @@
+Scan tool declarations and schema fields without indexing them by generated names.
+
+--- a/parser/engine/parser_engine.py
++++ b/parser/engine/parser_engine.py
+@@ -12,6 +12,7 @@
+ from typing import TYPE_CHECKING
+
+ import regex as re
++from confer_gpu.tools import StringFields, field_schema
+
+ from vllm.entrypoints.chat_utils import get_tool_call_id_type, make_tool_call_id
+ from vllm.entrypoints.generate.base.protocol import (
+@@ -62,7 +63,7 @@
+         self._args_parts: list[str] = []
+         self._args_joined: str | None = ""
+         self.name_sent: bool = False
+-        self.string_keys: set[str] | None = None
++        self.string_keys: StringFields | None = None
+         self.streamed_json: str = ""
+
+     @property
+@@ -147,7 +148,7 @@
+             self._reasoning_start_token_id = vocab.get(start_text)
+         if end_text:
+             self._reasoning_end_token_id = vocab.get(end_text)
+-        self._turn_boundary_token_ids: frozenset[int] = frozenset(
++        self._turn_boundary_token_ids = tuple(
+             token_id
+             for token in parser_engine_config.turn_boundary_tokens
+             if (token_id := vocab.get(token)) is not None
+@@ -275,7 +276,7 @@
+         """Coerce all values in *args* using *properties* schemas."""
+         changed = False
+         for key, value in args.items():
+-            prop = properties.get(key)
++            prop = field_schema(properties, key)
+             if not isinstance(prop, dict):
+                 continue
+             coerced, val_changed = ParserEngine._coerce_value(value, prop)
+@@ -285,7 +286,7 @@
+         return args, changed
+
+     @staticmethod
+-    def _safe_arg_prefix(json_str: str, string_keys: set[str] | None = None) -> str:
++    def _safe_arg_prefix(json_str: str, string_keys: StringFields | None = None) -> str:
+         """Return the prefix of *json_str* up to the last top-level value.
+
+         Middle values (followed by a comma) are stable across streaming
+@@ -350,7 +351,7 @@
+         return json_str
+
+     @staticmethod
+-    def _streamable_string_keys(properties: dict) -> set[str] | None:
++    def _streamable_string_keys(properties: dict) -> StringFields | None:
+         """Return keys whose trailing string values can safely stream.
+
+         ``None`` means there is no schema, so all string values keep their
+@@ -361,11 +362,7 @@
+         if not properties:
+             return None
+
+-        streamable: set[str] = set()
+-        for key, schema in properties.items():
+-            if set(extract_types_from_schema(schema)) == {"string"}:
+-                streamable.add(key)
+-        return streamable
++        return StringFields(properties, extract_types_from_schema)
+
+     def _fix_arg_types(self, args_json: str, func_name: str) -> str:
+         """Correct parameter types using the tool schema.
+@@ -937,7 +934,7 @@
+             return None
+
+         structural = self._arg_structural_chars
+-        if structural is not None and structural.isdisjoint(raw_delta):
++        if structural is not None and sum(ch in raw_delta for ch in structural) == 0:
+             return None
+
+         slot = self._tool_slots[idx]
+--- a/tool_parsers/utils.py
++++ b/tool_parsers/utils.py
+@@ -269,25 +269,33 @@
+         raise TypeError(f"Unsupported tool type: {type(tool)}")
+
+
++def _find_function(
++    tools: list[Tool] | None,
++    tool_name: str,
++) -> tuple[str, dict[str, Any] | None] | None:
++    from confer_gpu.tools import find_named
++
++    def declarations():
++        for tool in tools or ():
++            if isinstance(tool, ChatCompletionToolsParam):
++                yield _extract_tool_info(tool)
++            else:
++                yield from iter_response_function_tool_info(tool)
++
++    return find_named(declarations(), tool_name)
++
++
+ def find_tool_properties(
+     tools: list[Tool] | None,
+     tool_name: str,
+ ) -> dict[str, Any]:
+     """Find a tool by name and return its properties dict, or {}."""
+-    if not tools:
++    function = _find_function(tools, tool_name)
++    if function is None:
+         return {}
+-    for tool in tools:
+-        if isinstance(tool, (FunctionTool, NamespaceTool)):
+-            for name, params in iter_response_function_tool_info(tool):
+-                if name == tool_name:
+-                    return (params or {}).get("properties", {})
+-            continue
+-        if not _is_function_tool(tool):
+-            continue
+-        name, params = _extract_tool_info(tool)
+-        if name == tool_name:
+-            return (params or {}).get("properties", {})
+-    return {}
++
++    _, params = function
++    return (params or {}).get("properties", {})
+
+
+ def find_tool_name(
+@@ -295,20 +303,7 @@
+     tool_name: str,
+ ) -> bool:
+     """Return whether a function tool with *tool_name* exists."""
+-    if not tools:
+-        return False
+-    for tool in tools:
+-        if isinstance(tool, (FunctionTool, NamespaceTool)):
+-            for name, _ in iter_response_function_tool_info(tool):
+-                if name == tool_name:
+-                    return True
+-            continue
+-        if not _is_function_tool(tool):
+-            continue
+-        name, _ = _extract_tool_info(tool)
+-        if name == tool_name:
+-            return True
+-    return False
++    return _find_function(tools, tool_name) is not None
+
+
+ def _get_tool_schema_from_name_and_params(
