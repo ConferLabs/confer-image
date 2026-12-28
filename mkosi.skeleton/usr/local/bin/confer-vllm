@@ -17,6 +17,7 @@
 #   VLLM_MAMBA_SSM_CACHE_DTYPE  e.g. bfloat16; unset = engine default
 #   VLLM_ENABLE_CHUNKED_PREFILL 1 (default) | 0
 #   VLLM_ENABLE_PREFIX_CACHING  0 (default) | 1
+#   VLLM_IMAGE_FETCH_TIMEOUT    seconds vLLM waits for each image from the proxy (default 60)
 #   VLLM_ASYNC_SCHEDULING       1 (default) | 0 to run the scheduler synchronously
 #   VLLM_GDN_DECODE_KERNEL      cuda (default) | triton
 #   VLLM_MODEL_RUNNER           v2 only
@@ -32,6 +33,7 @@ is_true() { [[ "${1:-0}" =~ ^(1|true|yes)$ ]]; }
 case "${VLLM_GDN_DECODE_KERNEL:-cuda}" in cuda|triton) ;; *) echo "confer-vllm: VLLM_GDN_DECODE_KERNEL must be cuda or triton" >&2; exit 64 ;; esac
 case "${VLLM_CUDA_LAUNCH_BLOCKING:-0}" in 0|1) ;; *) echo "confer-vllm: VLLM_CUDA_LAUNCH_BLOCKING must be 0 or 1" >&2; exit 64 ;; esac
 case "${VLLM_CC_MULTISTEP:-0}" in 0|2) ;; *) echo "confer-vllm: VLLM_CC_MULTISTEP must be 0 or 2" >&2; exit 64 ;; esac
+[[ "${VLLM_IMAGE_FETCH_TIMEOUT:-60}" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "confer-vllm: VLLM_IMAGE_FETCH_TIMEOUT must be a whole number of seconds" >&2; exit 64; }
 
 if [[ "${VLLM_MODEL_RUNNER-v2}" != v2 ]]; then
   echo "confer-vllm: GPU tokenization requires the V2 model runner" >&2
@@ -74,6 +76,9 @@ is_true "${VLLM_CUDA_LAUNCH_BLOCKING:-0}"    && engine_env+=(CUDA_LAUNCH_BLOCKIN
 # support, so keep vLLM on its custom (IPC) all-reduce with NCCL fallback.
 # They also cannot serve GPU reads of pinned host memory in place, so Model Runner
 # V2 must stage its inputs through explicit copies (see the vLLM source override).
+# Images come from the proxy, which converts a connection's images a few at a time, so
+# a fetch can wait well past vLLM's 5 s default; one that times out starts over. The
+# proxy gives up on an image after 35 s, so the default waits longer than that.
 exec env -i \
   PATH=/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin \
   CUDA_HOME=/usr/local/cuda \
@@ -84,5 +89,6 @@ exec env -i \
   VLLM_ALLREDUCE_USE_SYMM_MEM=0 \
   VLLM_GDN_DECODE_KERNEL="${VLLM_GDN_DECODE_KERNEL:-cuda}" \
   VLLM_UVA_ZERO_COPY=0 \
+  VLLM_IMAGE_FETCH_TIMEOUT="${VLLM_IMAGE_FETCH_TIMEOUT:-60}" \
   "${engine_env[@]}" \
   /usr/bin/python3 -m vllm.entrypoints.openai.api_server "${args[@]}"
