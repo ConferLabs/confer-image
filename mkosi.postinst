@@ -157,27 +157,26 @@ echo "✓ DCAP collateral provider configured"
 # Install Vector static binary (apt package has dependency issues with snapshot repos)
 echo "==> Installing Vector log shipper"
 VECTOR_VERSION="0.51.1"
+# The release tarball's SHA-256 as published in vector-${VECTOR_VERSION}-SHA256SUMS.
+VECTOR_SHA256="4ba0b5f97a1f25232199f0d43c507a0ff43d4e8abe929e53ac1f5454571366e9"
 VECTOR_URL="https://packages.timber.io/vector/${VECTOR_VERSION}/vector-${VECTOR_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
 VECTOR_TARBALL="/buildroot/tmp/vector.tar.gz"
 
-if [ ! -f /buildroot/usr/bin/vector ]; then
-    echo "Downloading Vector ${VECTOR_VERSION}..."
-    curl -fsSL "${VECTOR_URL}" -o "${VECTOR_TARBALL}"
+echo "Downloading Vector ${VECTOR_VERSION}..."
+curl -fsSL "${VECTOR_URL}" -o "${VECTOR_TARBALL}"
+echo "${VECTOR_SHA256}  ${VECTOR_TARBALL}" | sha256sum --check --strict -
 
-    echo "Extracting Vector..."
-    tar -xzf "${VECTOR_TARBALL}" -C /buildroot/tmp/
+echo "Extracting Vector..."
+tar -xzf "${VECTOR_TARBALL}" -C /buildroot/tmp/
 
-    # Install binary
-    cp "/buildroot/tmp/vector-x86_64-unknown-linux-gnu/bin/vector" /buildroot/usr/bin/vector
-    chmod +x /buildroot/usr/bin/vector
+# Install binary
+cp "/buildroot/tmp/vector-x86_64-unknown-linux-gnu/bin/vector" /buildroot/usr/bin/vector
+chmod +x /buildroot/usr/bin/vector
 
-    # Clean up
-    rm -rf "${VECTOR_TARBALL}" "/buildroot/tmp/vector-x86_64-unknown-linux-gnu"
+# Clean up
+rm -rf "${VECTOR_TARBALL}" "/buildroot/tmp/vector-x86_64-unknown-linux-gnu"
 
-    echo "✓ Vector ${VECTOR_VERSION} installed"
-else
-    echo "✓ Vector already installed, skipping"
-fi
+echo "✓ Vector ${VECTOR_VERSION} installed"
 
 # Enable services
 chroot /buildroot systemctl enable nvidia-persistenced.service

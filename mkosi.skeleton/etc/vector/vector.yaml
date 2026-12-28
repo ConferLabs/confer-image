@@ -42,6 +42,14 @@ transforms:
       - journald
     source: |
       .instance = get_env_var!("INSTANCE_ID")
+      if is_string(.message) {
+        message = string!(.message)
+        message = replace(message, r'\bek=[^&\s"\x27]+', "ek=<redacted>")
+        message = replace(message, r'\btoken=[^&\s"\x27]+', "token=<redacted>")
+        .message = replace(message, r'\bkey=[^&\s"\x27]+', "key=<redacted>")
+      } else if exists(.message) {
+        .message = "<message withheld: not text>"
+      }
 
 # =============================================================================
 # SINKS
